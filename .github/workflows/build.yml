@@ -1,0 +1,153 @@
+# Builds Moonlight with the Recomp look: official sources at a pinned commit + our patch.
+# Outputs (Actions run page -> Artifacts):
+#   Moonlight-Recomp-Windows-installer  (one setup .exe for x64 + arm64)
+#   Moonlight-Recomp-Windows-arm64      (portable folder, Galaxy Book S)
+#   Moonlight-Recomp-Windows-x64        (portable folder, ROG Ally)
+#   Moonlight-Recomp-Android            (APK)
+name: Build Moonlight Recomp
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  QT_COMMIT: c8b3e89113a08457ca3ec0d17a8dbc822f3d581e
+  ANDROID_COMMIT: b33c5453ca91370e2802d8596dc24543fadcc672
+  QT_VERSION: 6.12.1
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v5
+        with:
+          path: recomp
+
+      - name: Checkout moonlight-qt
+        uses: actions/checkout@v5
+        with:
+          repository: moonlight-stream/moonlight-qt
+          ref: ${{ env.QT_COMMIT }}
+          submodules: recursive
+          path: src
+
+      - name: Apply Recomp patch
+        shell: bash
+        working-directory: src
+        run: git apply --whitespace=nowarn ../recomp/moonlight-qt-recomp.patch
+
+      - name: Download dependencies
+        working-directory: src
+        run: powershell ./setup-deps.ps1
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          cache: true
+          set-env: false
+          add-tools-to-path: false
+          tools: 'tools_qtcreator_gui'
+          version: ${{ env.QT_VERSION }}
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
+
+      - name: Install Qt ARM64
+        uses: jurplel/install-qt-action@v4
+        with:
+          cache: true
+          set-env: false
+          add-tools-to-path: false
+          arch: win64_msvc2022_arm64_cross_compiled
+          version: ${{ env.QT_VERSION }}
+
+      - name: Build x64
+        shell: cmd
+        working-directory: src
+        run: |
+          set "PATH=%QT_PATH%;%PATH%"
+          scripts\build-arch.bat Release x64
+        env:
+          QT_PATH: ${{ runner.workspace }}\Qt\${{ env.QT_VERSION }}\msvc2022_64\bin
+
+      - name: Build ARM64
+        shell: cmd
+        working-directory: src
+        run: |
+          set "PATH=%QT_PATH%;%PATH%"
+          scripts\build-arch.bat Release arm64
+        env:
+          QT_PATH: ${{ runner.workspace }}\Qt\${{ env.QT_VERSION }}\msvc2022_arm64\bin
+
+      - name: Build installer
+        shell: cmd
+        working-directory: src
+        run: scripts\generate-bundle.bat Release
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: Moonlight-Recomp-Windows-installer
+          path: src/build/installer-Release/*.exe
+          if-no-files-found: error
+
+      - name: Upload portable arm64
+        uses: actions/upload-artifact@v6
+        with:
+          name: Moonlight-Recomp-Windows-arm64
+          path: src/build/deploy-arm64-release/*
+          if-no-files-found: error
+
+      - name: Upload portable x64
+        uses: actions/upload-artifact@v6
+        with:
+          name: Moonlight-Recomp-Windows-x64
+          path: src/build/deploy-x64-release/*
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v5
+        with:
+          path: recomp
+
+      - name: Checkout moonlight-android
+        uses: actions/checkout@v5
+        with:
+          repository: moonlight-stream/moonlight-android
+          ref: ${{ env.ANDROID_COMMIT }}
+          submodules: recursive
+          path: src
+
+      - name: Apply Recomp patch
+        working-directory: src
+        run: git apply --whitespace=nowarn ../recomp/moonlight-android-recomp.patch
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Accept Android SDK licenses
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+
+      - name: Build APK
+        working-directory: src
+        run: ./gradlew assembleNonRootRelease
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: Moonlight-Recomp-Android
+          path: src/app/build/outputs/apk/nonRoot/release/*.apk
+          if-no-files-found: error

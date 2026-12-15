@@ -38,7 +38,13 @@ jobs:
       - name: Apply Recomp patch
         shell: bash
         working-directory: src
-        run: git apply --whitespace=nowarn ../recomp/moonlight-qt-recomp.patch
+        run: |
+          # Windows checkouts use CRLF: strip it from the patch, apply to the
+          # index (LF blobs), then rewrite the work tree from the index.
+          tr -d '\r' < ../recomp/moonlight-qt-recomp.patch > "$RUNNER_TEMP/qt.patch"
+          git apply --cached --whitespace=nowarn "$RUNNER_TEMP/qt.patch"
+          git checkout-index -a -f
+          git status --short | head -50
 
       - name: Download dependencies
         working-directory: src

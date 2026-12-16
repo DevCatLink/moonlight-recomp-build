@@ -1,0 +1,506 @@
+diff --git a/app/backend/autoupdatechecker.cpp b/app/backend/autoupdatechecker.cpp
+index ed494f8f..d156b487 100644
+--- a/app/backend/autoupdatechecker.cpp
++++ b/app/backend/autoupdatechecker.cpp
+@@ -1,4 +1,5 @@
+ #include "autoupdatechecker.h"
++#include "recompchannel.h"
+ 
+ #include <QNetworkReply>
+ #include <QJsonDocument>
+@@ -6,11 +7,28 @@
+ #include <QJsonObject>
+ #include <QSysInfo>
+ #include <QTextStream>
++#include <QRegularExpression>
++#include <QCoreApplication>
++#include <QCryptographicHash>
++#include <QDir>
++#include <QFile>
++#include <QProcess>
++#include <QTimer>
+ 
+ #include <utility>
+ 
++#ifndef RECOMP_UPDATE_REPO
++#define RECOMP_UPDATE_REPO "DevCatLink/moonlight-recomp-build"
++#endif
++
++#ifndef RECOMP_UPDATE_CHANNEL
++#define RECOMP_UPDATE_CHANNEL "stable"
++#endif
++
+ AutoUpdateChecker::AutoUpdateChecker(QObject *parent) :
+-    QObject(parent)
++    QObject(parent),
++    m_DownloadNam(nullptr),
++    m_Installing(false)
+ {
+     m_Nam = new QNetworkAccessManager(this);
+ 
+@@ -24,13 +42,18 @@ AutoUpdateChecker::AutoUpdateChecker(QObject *parent) :
+             this, &AutoUpdateChecker::handleUpdateCheckRequestFinished);
+ 
+     QString currentVersion(VERSION_STR);
+-    qDebug() << "Current Moonlight version:" << currentVersion;
++    qDebug() << "Current Moonlight version:" << currentVersion << "update channel:" << RECOMP_UPDATE_CHANNEL;
+     parseStringToVersionQuad(currentVersion, m_CurrentVersionQuad);
+ 
+     // Should at least have a 1.0-style version number
+     Q_ASSERT(m_CurrentVersionQuad.count() > 1);
+ }
+ 
++QString AutoUpdateChecker::updateChannel()
++{
++    return QStringLiteral(RECOMP_UPDATE_CHANNEL);
++}
++
+ void AutoUpdateChecker::start()
+ {
+     if (!m_Nam) {
+@@ -47,9 +70,11 @@ void AutoUpdateChecker::start()
+     QT_WARNING_POP
+ #endif
+ 
+-    // We'll get a callback when this is finished
+-    QUrl url("https://moonlight-stream.org/updates/qt.json");
++    // Our own releases (newest first). We'll get a callback when this is finished.
++    QUrl url(QStringLiteral("https://api.github.com/repos/" RECOMP_UPDATE_REPO "/releases?per_page=30"));
+     QNetworkRequest request(url);
++    request.setRawHeader("Accept", "application/vnd.github+json");
++    request.setRawHeader("User-Agent", "Moonlight-Recomp-Updater");
+ #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+     request.setAttribute(QNetworkRequest::Http2AllowedAttribute, true);
+ #else
+@@ -67,21 +92,6 @@ void AutoUpdateChecker::parseStringToVersionQuad(QString& string, QVector<int>&
+     }
+ }
+ 
+-QString AutoUpdateChecker::getPlatform()
+-{
+-#if defined(STEAM_LINK)
+-    return QStringLiteral("steamlink");
+-#elif defined(APP_IMAGE)
+-    return QStringLiteral("appimage");
+-#elif defined(Q_OS_DARWIN) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+-    // Qt 6 changed this from 'osx' to 'macos'. Use the old one
+-    // to be consistent (and not require another entry in the manifest).
+-    return QStringLiteral("osx");
+-#else
+-    return QSysInfo::productType();
+-#endif
+-}
+-
+ int AutoUpdateChecker::compareVersion(QVector<int>& version1, QVector<int>& version2) {
+     for (int i = 0;; i++) {
+         int v1Val = 0;
+@@ -108,6 +118,33 @@ int AutoUpdateChecker::compareVersion(QVector<int>& version1, QVector<int>& vers
+     }
+ }
+ 
++bool AutoUpdateChecker::isInstalledCopy()
++{
++#ifdef Q_OS_WIN32
++    // The installer puts us under Program Files. Portable copies (the zip
++    // folders) can't be updated by running the installer.
++    QString appDir = QDir::cleanPath(QCoreApplication::applicationDirPath());
++    const char* envVars[] = { "ProgramW6432", "ProgramFiles", "ProgramFiles(x86)" };
++    for (const char* var : envVars) {
++        QString programFiles = QDir::cleanPath(qEnvironmentVariable(var));
++        if (!programFiles.isEmpty() &&
++                appDir.startsWith(programFiles + "/", Qt::CaseInsensitive)) {
++            return true;
++        }
++    }
++#endif
++    return false;
++}
++
++bool AutoUpdateChecker::canInstallUpdate()
++{
++#ifdef Q_OS_WIN32
++    return !m_InstallerUrl.isEmpty() && isInstalledCopy();
++#else
++    return false;
++#endif
++}
++
+ void AutoUpdateChecker::handleUpdateCheckRequestFinished(QNetworkReply* reply)
+ {
+     Q_ASSERT(reply->isFinished());
+@@ -117,106 +154,172 @@ void AutoUpdateChecker::handleUpdateCheckRequestFinished(QNetworkReply* reply)
+     m_Nam->deleteLater();
+     m_Nam = nullptr;
+ 
+-    if (reply->error() == QNetworkReply::NoError) {
+-        QTextStream stream(reply);
++    if (reply->error() != QNetworkReply::NoError) {
++        qWarning() << "Update checking failed with error:" << reply->error();
++        reply->deleteLater();
++        return;
++    }
+ 
+-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+-        stream.setEncoding(QStringConverter::Utf8);
+-#else
+-        stream.setCodec("UTF-8");
+-#endif
++    QByteArray json = reply->readAll();
++    reply->deleteLater();
++
++    QJsonParseError error;
++    QJsonDocument jsonDoc = QJsonDocument::fromJson(json, &error);
++    if (jsonDoc.isNull() || !jsonDoc.isArray()) {
++        qWarning() << "Release list malformed:" << error.errorString();
++        return;
++    }
++
++    bool betaChannel = QStringLiteral(RECOMP_UPDATE_CHANNEL) == QStringLiteral("beta");
++    static const QRegularExpression versionRegex(QStringLiteral("(\\d+(?:\\.\\d+)+)"));
++
++    QJsonObject bestRelease;
++    QVector<int> bestVersionQuad;
++    QString bestVersion;
++
++    QJsonArray releases = jsonDoc.array();
++    for (const auto& entry : std::as_const(releases)) {
++        if (!entry.isObject()) {
++            continue;
++        }
++
++        QJsonObject release = entry.toObject();
++        if (release["draft"].toBool()) {
++            continue;
++        }
++
++        // Beta builds follow the pre-releases, stable builds the releases
++        if (release["prerelease"].toBool() != betaChannel) {
++            continue;
++        }
++
++        QRegularExpressionMatch match = versionRegex.match(release["tag_name"].toString());
++        if (!match.hasMatch()) {
++            continue;
++        }
+ 
+-        // Read all data and queue the reply for deletion
+-        QString jsonString = stream.readAll();
++        QString version = match.captured(1);
++        QVector<int> versionQuad;
++        parseStringToVersionQuad(version, versionQuad);
++
++        if (bestVersion.isEmpty() || compareVersion(bestVersionQuad, versionQuad) < 0) {
++            bestRelease = release;
++            bestVersionQuad = versionQuad;
++            bestVersion = version;
++        }
++    }
++
++    if (bestVersion.isEmpty()) {
++        qDebug() << "No" << RECOMP_UPDATE_CHANNEL << "release found in" << RECOMP_UPDATE_REPO;
++        return;
++    }
++
++    qDebug() << "Newest" << RECOMP_UPDATE_CHANNEL << "release:" << bestVersion;
++
++    if (compareVersion(m_CurrentVersionQuad, bestVersionQuad) >= 0) {
++        qDebug() << "Moonlight Recomp is up to date";
++        return;
++    }
++
++    // Find the setup .exe among the release files
++    QJsonArray assets = bestRelease["assets"].toArray();
++    for (const auto& assetEntry : std::as_const(assets)) {
++        QJsonObject asset = assetEntry.toObject();
++        QString name = asset["name"].toString();
++        if (name.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive) &&
++                name.contains(QStringLiteral("Setup"), Qt::CaseInsensitive)) {
++            m_InstallerUrl = asset["browser_download_url"].toString();
++            m_InstallerName = name;
++
++            // GitHub lists "sha256:<hex>" for release files
++            QString digest = asset["digest"].toString();
++            if (digest.startsWith(QStringLiteral("sha256:"))) {
++                m_InstallerDigest = digest.mid(7).toLower();
++            }
++            break;
++        }
++    }
++
++    qDebug() << "Update available:" << bestVersion << m_InstallerName;
++    emit onUpdateAvailable(bestVersion, bestRelease["html_url"].toString());
++}
++
++void AutoUpdateChecker::installUpdate()
++{
++#ifdef Q_OS_WIN32
++    if (m_Installing) {
++        return;
++    }
++    if (!canInstallUpdate()) {
++        emit onUpdateFailed(tr("This copy can't update itself. Download the new version from the release page."));
++        return;
++    }
++
++    m_Installing = true;
++
++    if (m_DownloadNam == nullptr) {
++        m_DownloadNam = new QNetworkAccessManager(this);
++        m_DownloadNam->setStrictTransportSecurityEnabled(true);
++        m_DownloadNam->setRedirectPolicy(QNetworkRequest::NoLessSafeRedirectPolicy);
++    }
++
++    QNetworkRequest request{QUrl(m_InstallerUrl)};
++    request.setRawHeader("User-Agent", "Moonlight-Recomp-Updater");
++    request.setRawHeader("Accept", "application/octet-stream");
++    QNetworkReply* reply = m_DownloadNam->get(request);
++
++    connect(reply, &QNetworkReply::downloadProgress, this,
++            [this](qint64 received, qint64 total) {
++        if (total > 0) {
++            emit onUpdateProgress((int)((received * 100) / total));
++        }
++    });
++
++    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+         reply->deleteLater();
++        m_Installing = false;
+ 
+-        QJsonParseError error;
+-        QJsonDocument jsonDoc = QJsonDocument::fromJson(jsonString.toUtf8(), &error);
+-        if (jsonDoc.isNull()) {
+-            qWarning() << "Update manifest malformed:" << error.errorString();
++        if (reply->error() != QNetworkReply::NoError) {
++            qWarning() << "Update download failed:" << reply->errorString();
++            emit onUpdateFailed(tr("Download failed: %1").arg(reply->errorString()));
+             return;
+         }
+ 
+-        QJsonArray array = jsonDoc.array();
+-        if (array.isEmpty()) {
+-            qWarning() << "Update manifest doesn't contain an array";
++        QByteArray data = reply->readAll();
++        if (data.size() < 1024 * 1024) {
++            emit onUpdateFailed(tr("Download failed: the file is too small"));
+             return;
+         }
+ 
+-        for (const auto& updateEntry : std::as_const(array)) {
+-            if (updateEntry.isObject()) {
+-                QJsonObject updateObj = updateEntry.toObject();
+-                if (!updateObj.contains("platform") ||
+-                        !updateObj.contains("arch") ||
+-                        !updateObj.contains("version") ||
+-                        !updateObj.contains("browser_url")) {
+-                    qWarning() << "Update manifest entry missing vital field";
+-                    continue;
+-                }
+-
+-                if (!updateObj["platform"].isString() ||
+-                        !updateObj["arch"].isString() ||
+-                        !updateObj["version"].isString() ||
+-                        !updateObj["browser_url"].isString()) {
+-                    qWarning() << "Update manifest entry has unexpected vital field type";
+-                    continue;
+-                }
+-
+-                if (updateObj["arch"] == QSysInfo::buildCpuArchitecture() &&
+-                        updateObj["platform"] == getPlatform()) {
+-
+-                    // Check the kernel version minimum if one exists
+-                    if (updateObj.contains("kernel_version_at_least") && updateObj["kernel_version_at_least"].isString()) {
+-                        QVector<int> requiredVersionQuad;
+-                        QVector<int> actualVersionQuad;
+-
+-                        QString requiredVersion = updateObj["kernel_version_at_least"].toString();
+-                        QString actualVersion = QSysInfo::kernelVersion();
+-                        parseStringToVersionQuad(requiredVersion, requiredVersionQuad);
+-                        parseStringToVersionQuad(actualVersion, actualVersionQuad);
+-
+-                        if (compareVersion(actualVersionQuad, requiredVersionQuad) < 0) {
+-                            qDebug() << "Skipping manifest entry due to kernel version (" << actualVersion << "<" << requiredVersion << ")";
+-                            continue;
+-                        }
+-                    }
+-
+-                    qDebug() << "Found update manifest match for current platform";
+-
+-                    QString latestVersion = updateObj["version"].toString();
+-                    qDebug() << "Latest version of Moonlight for this platform is:" << latestVersion;
+-
+-                    QVector<int> latestVersionQuad;
+-                    parseStringToVersionQuad(latestVersion, latestVersionQuad);
+-
+-                    int res = compareVersion(m_CurrentVersionQuad, latestVersionQuad);
+-                    if (res < 0) {
+-                        // m_CurrentVersionQuad < latestVersionQuad
+-                        qDebug() << "Update available";
+-                        emit onUpdateAvailable(updateObj["version"].toString(),
+-                                               updateObj["browser_url"].toString());
+-                        return;
+-                    }
+-                    else if (res > 0) {
+-                        qDebug() << "Update manifest version lower than current version";
+-                        return;
+-                    }
+-                    else {
+-                        qDebug() << "Update manifest version equal to current version";
+-                        return;
+-                    }
+-                }
+-            }
+-            else {
+-                qWarning() << "Update manifest contained unrecognized entry:" << updateEntry.toString();
++        if (!m_InstallerDigest.isEmpty()) {
++            QString actual = QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
++            if (actual != m_InstallerDigest) {
++                qWarning() << "Update checksum mismatch:" << actual << "expected" << m_InstallerDigest;
++                emit onUpdateFailed(tr("Download failed: checksum mismatch"));
++                return;
+             }
+         }
+ 
+-        qWarning() << "No entry in update manifest found for current platform:"
+-                   << QSysInfo::buildCpuArchitecture() << getPlatform() << QSysInfo::kernelVersion();
+-    }
+-    else {
+-        qWarning() << "Update checking failed with error:" << reply->error();
+-        reply->deleteLater();
+-    }
++        QString path = QDir(QDir::tempPath()).filePath(m_InstallerName);
++        QFile file(path);
++        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
++                file.write(data) != data.size()) {
++            emit onUpdateFailed(tr("Could not save the installer to %1").arg(path));
++            return;
++        }
++        file.close();
++
++        // Passive install: progress bar only, Windows asks for admin rights.
++        // Moonlight quits right away so its files can be replaced.
++        qInfo() << "Starting installer:" << path;
++        if (!QProcess::startDetached(path, { QStringLiteral("/passive"), QStringLiteral("/norestart") })) {
++            emit onUpdateFailed(tr("Could not start the installer"));
++            return;
++        }
++
++        QTimer::singleShot(500, this, []() { QCoreApplication::quit(); });
++    });
++#else
++    emit onUpdateFailed(tr("Automatic install is only available on Windows."));
++#endif
+ }
+diff --git a/app/backend/autoupdatechecker.h b/app/backend/autoupdatechecker.h
+index b3636238..5da96cac 100644
+--- a/app/backend/autoupdatechecker.h
++++ b/app/backend/autoupdatechecker.h
+@@ -4,6 +4,10 @@
+ #include <QNetworkAccessManager>
+ #include <QVector>
+ 
++// Moonlight Recomp: updates come from the GitHub releases of our build repo
++// (RECOMP_UPDATE_REPO), not from moonlight-stream.org. Beta builds follow the
++// pre-releases, stable builds the normal releases. The CI writes the channel
++// into recompchannel.h and the build number into version.txt (6.2.<run>).
+ class AutoUpdateChecker : public QObject
+ {
+     Q_OBJECT
+@@ -12,9 +16,23 @@ public:
+ 
+     Q_INVOKABLE void start();
+ 
++    // True when installUpdate() can download and run the installer
++    // (Windows, installed copy, the release has a setup .exe)
++    Q_INVOKABLE bool canInstallUpdate();
++
++    // Downloads the setup .exe of the newest release, checks it, runs it
++    // and quits Moonlight so the installer can replace the files.
++    Q_INVOKABLE void installUpdate();
++
++    Q_INVOKABLE QString updateChannel();
++
+ signals:
+     void onUpdateAvailable(QString newVersion, QString url);
+ 
++    void onUpdateProgress(int percent);
++
++    void onUpdateFailed(QString reason);
++
+ private slots:
+     void handleUpdateCheckRequestFinished(QNetworkReply* reply);
+ 
+@@ -23,8 +41,13 @@ private:
+ 
+     int compareVersion(QVector<int>& version1, QVector<int>& version2);
+ 
+-    QString getPlatform();
++    bool isInstalledCopy();
+ 
+     QVector<int> m_CurrentVersionQuad;
+     QNetworkAccessManager* m_Nam;
++    QNetworkAccessManager* m_DownloadNam;
++    QString m_InstallerUrl;
++    QString m_InstallerName;
++    QString m_InstallerDigest;
++    bool m_Installing;
+ };
+diff --git a/app/backend/recompchannel.h b/app/backend/recompchannel.h
+new file mode 100644
+index 00000000..7f7c5270
+--- /dev/null
++++ b/app/backend/recompchannel.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++// Moonlight Recomp update channel: "stable" follows the GitHub releases,
++// "beta" the pre-releases. The build workflow overwrites this file.
++#define RECOMP_UPDATE_CHANNEL "stable"
+diff --git a/app/gui/main.qml b/app/gui/main.qml
+--- a/app/gui/main.qml
++++ b/app/gui/main.qml
+@@ -403,7 +403,14 @@
+                 ToolTip.visible: hovered
+ 
+                 onClicked: {
+-                    if (SystemProperties.hasBrowser) {
++                    // Installed copies update themselves: download the new
++                    // setup from our GitHub releases and run it
++                    if (AutoUpdateChecker.canInstallUpdate()) {
++                        enabled = false
++                        text = qsTr("Downloading...")
++                        AutoUpdateChecker.installUpdate()
++                    }
++                    else if (SystemProperties.hasBrowser) {
+                         Qt.openUrlExternally(browserUrl);
+                     }
+                 }
+@@ -411,12 +418,28 @@
+                 function updateAvailable(version, url)
+                 {
+                     text = qsTr("Update %1").arg(version)
+-                    ToolTip.text = qsTr("Update available for Moonlight: Version %1").arg(version)
++                    ToolTip.text = AutoUpdateChecker.canInstallUpdate() ?
++                        qsTr("Moonlight Recomp %1 is out. Click to download and install it.").arg(version) :
++                        qsTr("Moonlight Recomp %1 is out. Click to open the download page.").arg(version)
+                     updateButton.browserUrl = url
+                     updateButton.visible = true
+                 }
+ 
++                function updateProgress(percent)
++                {
++                    text = qsTr("Downloading %1%").arg(percent)
++                }
++
++                function updateFailed(reason)
++                {
++                    enabled = true
++                    text = qsTr("Update failed")
++                    ToolTip.text = reason
++                }
++
+                 Component.onCompleted: {
+                     AutoUpdateChecker.onUpdateAvailable.connect(updateAvailable)
++                    AutoUpdateChecker.onUpdateProgress.connect(updateProgress)
++                    AutoUpdateChecker.onUpdateFailed.connect(updateFailed)
+                     AutoUpdateChecker.start()
+                 }

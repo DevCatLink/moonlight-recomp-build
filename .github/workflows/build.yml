@@ -17,6 +17,8 @@ env:
   QT_COMMIT: c8b3e89113a08457ca3ec0d17a8dbc822f3d581e
   ANDROID_COMMIT: b33c5453ca91370e2802d8596dc24543fadcc672
   QT_VERSION: 6.12.1
+  # Recomp builds are <base>.<run number>, so every build installs over the last one
+  RECOMP_VERSION_BASE: "6.2"
 
 jobs:
   windows:
@@ -48,7 +50,19 @@ jobs:
             tr -d '\r' < ../recomp/moonlight-qt-pip.patch > "$RUNNER_TEMP/pip.patch"
             git apply --cached --whitespace=nowarn "$RUNNER_TEMP/pip.patch"
           fi
+          # Beta: auto-update from our GitHub releases
+          if [ -f ../recomp/moonlight-qt-update.patch ]; then
+            tr -d '\r' < ../recomp/moonlight-qt-update.patch > "$RUNNER_TEMP/update.patch"
+            git apply --cached --whitespace=nowarn "$RUNNER_TEMP/update.patch"
+          fi
           git checkout-index -a -f
+          # Version (the updater compares it with the release tags) and update channel
+          printf '%s.%s' "$RECOMP_VERSION_BASE" "$GITHUB_RUN_NUMBER" > app/version.txt
+          if [ "$GITHUB_REF_NAME" = "beta" ]; then CHANNEL=beta; else CHANNEL=stable; fi
+          if [ -f app/backend/recompchannel.h ]; then
+            printf '#pragma once\n#define RECOMP_UPDATE_CHANNEL "%s"\n' "$CHANNEL" > app/backend/recompchannel.h
+          fi
+          echo "Moonlight Recomp $(cat app/version.txt), channel $CHANNEL"
           git status --short | head -50
 
       - name: Download dependencies
@@ -162,3 +176,39 @@ jobs:
           name: Moonlight-Recomp-Android
           path: src/app/build/outputs/apk/nonRoot/release/*.apk
           if-no-files-found: error
+
+  release:
+    # Every push to beta becomes a pre-release, every push to main a release.
+    # The app's updater reads these (beta builds the pre-releases, main builds the releases).
+    needs: [windows, android]
+    if: github.event_name == 'push' && (github.ref_name == 'beta' || github.ref_name == 'main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: dist
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          VER="$RECOMP_VERSION_BASE.$GITHUB_RUN_NUMBER"
+          mkdir out
+          cp dist/Moonlight-Recomp-Windows-installer/*.exe "out/MoonlightRecomp-Setup-$VER.exe"
+          (cd dist/Moonlight-Recomp-Windows-x64 && zip -qr "../../out/MoonlightRecomp-Windows-x64-portable-$VER.zip" .)
+          (cd dist/Moonlight-Recomp-Windows-arm64 && zip -qr "../../out/MoonlightRecomp-Windows-arm64-portable-$VER.zip" .)
+          cp dist/Moonlight-Recomp-Android/*.apk "out/MoonlightRecomp-Android-$VER.apk" || true
+          ls -la out
+          if [ "$GITHUB_REF_NAME" = "beta" ]; then
+            TAG="beta-$VER"; FLAGS="--prerelease"; TITLE="Moonlight Recomp $VER (beta)"
+          else
+            TAG="v$VER"; FLAGS="--latest"; TITLE="Moonlight Recomp $VER"
+          fi
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TITLE" $FLAGS \
+            --notes "Built from $GITHUB_REF_NAME at $GITHUB_SHA. Windows: run the Setup .exe (installed copies update themselves from the UPDATE button). Portable zips: unpack and run Moonlight.exe."

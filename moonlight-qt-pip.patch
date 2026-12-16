@@ -1,0 +1,518 @@
+diff --git a/app/settings/streamingpreferences.cpp b/app/settings/streamingpreferences.cpp
+index 6d143af6..ecdb749c 100644
+--- a/app/settings/streamingpreferences.cpp
++++ b/app/settings/streamingpreferences.cpp
+@@ -50,6 +50,7 @@
+ #define SER_SWAPFACEBUTTONS "swapfacebuttons"
+ #define SER_CAPTURESYSKEYS "capturesyskeys"
+ #define SER_KEEPAWAKE "keepawake"
++#define SER_PIPONSTART "piponstart"
+ #define SER_LANGUAGE "language"
+ #define SER_RENDERER "renderer"
+ 
+@@ -151,6 +152,7 @@ void StreamingPreferences::reload()
+     reverseScrollDirection = settings.value(SER_REVERSESCROLL, false).toBool();
+     swapFaceButtons = settings.value(SER_SWAPFACEBUTTONS, false).toBool();
+     keepAwake = settings.value(SER_KEEPAWAKE, true).toBool();
++    pipOnStart = settings.value(SER_PIPONSTART, false).toBool();
+     enableHdr = settings.value(SER_HDR, false).toBool();
+     captureSysKeysMode = static_cast<CaptureSysKeysMode>(settings.value(SER_CAPTURESYSKEYS,
+                                                          static_cast<int>(CaptureSysKeysMode::CSK_OFF)).toInt());
+@@ -362,6 +364,7 @@ void StreamingPreferences::save()
+     settings.setValue(SER_SWAPFACEBUTTONS, swapFaceButtons);
+     settings.setValue(SER_CAPTURESYSKEYS, captureSysKeysMode);
+     settings.setValue(SER_KEEPAWAKE, keepAwake);
++    settings.setValue(SER_PIPONSTART, pipOnStart);
+ }
+ 
+ int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)
+diff --git a/app/settings/streamingpreferences.h b/app/settings/streamingpreferences.h
+index 130d703d..5da73437 100644
+--- a/app/settings/streamingpreferences.h
++++ b/app/settings/streamingpreferences.h
+@@ -154,6 +154,7 @@ public:
+     Q_PROPERTY(bool reverseScrollDirection MEMBER reverseScrollDirection NOTIFY reverseScrollDirectionChanged)
+     Q_PROPERTY(bool swapFaceButtons MEMBER swapFaceButtons NOTIFY swapFaceButtonsChanged)
+     Q_PROPERTY(bool keepAwake MEMBER keepAwake NOTIFY keepAwakeChanged)
++    Q_PROPERTY(bool pipOnStart MEMBER pipOnStart NOTIFY pipOnStartChanged)
+     Q_PROPERTY(CaptureSysKeysMode captureSysKeysMode MEMBER captureSysKeysMode NOTIFY captureSysKeysModeChanged)
+     Q_PROPERTY(Language language MEMBER language NOTIFY languageChanged);
+ 
+@@ -187,6 +188,7 @@ public:
+     bool reverseScrollDirection;
+     bool swapFaceButtons;
+     bool keepAwake;
++    bool pipOnStart;
+     int packetSize;
+     AudioConfig audioConfig;
+     VideoCodecConfig videoCodecConfig;
+@@ -235,6 +237,7 @@ signals:
+     void swapFaceButtonsChanged();
+     void captureSysKeysModeChanged();
+     void keepAwakeChanged();
++    void pipOnStartChanged();
+     void languageChanged();
+     void rendererSelectionChanged();
+ 
+diff --git a/app/streaming/input/input.cpp b/app/streaming/input/input.cpp
+index a659d2e3..6260bcfd 100644
+--- a/app/streaming/input/input.cpp
++++ b/app/streaming/input/input.cpp
+@@ -133,6 +133,11 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
+     m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].scanCode = SDL_SCANCODE_K;
+     m_SpecialKeyCombos[KeyComboToggleKeyboardGrab].enabled = WMUtils::isRunningDesktopEnvironment();
+ 
++    m_SpecialKeyCombos[KeyComboTogglePictureInPicture].keyCombo = KeyComboTogglePictureInPicture;
++    m_SpecialKeyCombos[KeyComboTogglePictureInPicture].keyCode = SDLK_p;
++    m_SpecialKeyCombos[KeyComboTogglePictureInPicture].scanCode = SDL_SCANCODE_P;
++    m_SpecialKeyCombos[KeyComboTogglePictureInPicture].enabled = WMUtils::isRunningDesktopEnvironment();
++
+     m_OldIgnoreDevices = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
+     m_OldIgnoreDevicesExcept = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
+ 
+diff --git a/app/streaming/input/input.h b/app/streaming/input/input.h
+index 5a7b5f9d..977303b3 100644
+--- a/app/streaming/input/input.h
++++ b/app/streaming/input/input.h
+@@ -171,6 +171,7 @@ private:
+         KeyComboTogglePointerRegionLock,
+         KeyComboQuitAndExit,
+         KeyComboToggleKeyboardGrab,
++        KeyComboTogglePictureInPicture,
+         KeyComboMax
+     };
+ 
+diff --git a/app/streaming/input/keyboard.cpp b/app/streaming/input/keyboard.cpp
+index d89bb1d9..eb1bc440 100644
+--- a/app/streaming/input/keyboard.cpp
++++ b/app/streaming/input/keyboard.cpp
+@@ -180,6 +180,16 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
+         updateKeyboardGrabState();
+         break;
+ 
++    case KeyComboTogglePictureInPicture:
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                    "Detected picture-in-picture toggle combo");
++        Session::s_ActiveSession->togglePictureInPicture();
++
++        // Same as the full-screen toggle: key up events can get lost
++        // across the window transition.
++        raiseAllKeys();
++        break;
++
+     default:
+         Q_UNREACHABLE();
+     }
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 33d61632..90771029 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -16,6 +16,9 @@
+ #endif
+ 
+ #ifdef Q_OS_WIN32
++// For the picture-in-picture double-click hook
++#include <SDL_syswm.h>
++
+ // Scaling the icon down on Win32 looks dreadful, so render at lower res
+ #define ICON_SIZE 32
+ #else
+@@ -28,6 +31,7 @@
+ #define SDL_CODE_GAMECONTROLLER_SET_MOTION_EVENT_STATE 103
+ #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
+ #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
++#define SDL_CODE_PIP_EXIT 106
+ 
+ #include <openssl/rand.h>
+ 
+@@ -566,6 +570,11 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
+       m_VideoDecoder(nullptr),
+       m_DecoderLock(SDL_CreateMutex()),
+       m_AudioMuted(false),
++      m_PipActive(false),
++      m_PipWasFullScreen(false),
++      m_PipWasMaximized(false),
++      m_PipWasCapturing(false),
++      m_PipRestoreRect({0, 0, 0, 0}),
+       m_QtWindow(nullptr),
+       m_UnexpectedTermination(true), // Failure prior to streaming is unexpected
+       m_InputHandler(nullptr),
+@@ -1529,6 +1538,15 @@ void Session::updateOptimalWindowDisplayMode()
+ 
+ void Session::toggleFullscreen()
+ {
++    if (m_PipActive) {
++        // Leave picture-in-picture first. If that already brought back
++        // full-screen, there's nothing left to toggle.
++        setPictureInPicture(false);
++        if (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN) {
++            return;
++        }
++    }
++
+     bool fullScreen = !(SDL_GetWindowFlags(m_Window) & m_FullScreenFlag);
+ 
+ #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN)
+@@ -1574,6 +1592,221 @@ void Session::toggleFullscreen()
+     m_InputHandler->updatePointerRegionLock();
+ }
+ 
++SDL_HitTestResult SDLCALL Session::pipHitTest(SDL_Window* window, const SDL_Point* area, void* data)
++{
++    Session* session = (Session*)data;
++
++    // With input captured (Ctrl+Alt+Shift+Z), the small window plays like
++    // a normal one: mouse input goes to the stream.
++    if (session->m_InputHandler != nullptr && session->m_InputHandler->isCaptureActive()) {
++        return SDL_HITTEST_NORMAL;
++    }
++
++    // The whole window acts like a title bar: drag it to move it. We keep
++    // SDL's plain borderless style (no resize frame, no maximize box), so
++    // Windows does not snap it to full size when it is dragged to the top
++    // edge. The mouse wheel resizes it instead (see resizePictureInPicture).
++    (void)window;
++    (void)area;
++    return SDL_HITTEST_DRAGGABLE;
++}
++
++#ifdef Q_OS_WIN32
++void SDLCALL Session::pipWindowsMessageHook(void* userdata, void* hWnd, unsigned int message, Uint64 wParam, Sint64 lParam)
++{
++    (void)wParam;
++    (void)lParam;
++
++    // SDL_PumpEvents() also pumps the Qt windows of this thread: only our
++    // stream window (passed as userdata) counts.
++    if (hWnd != userdata) {
++        return;
++    }
++
++    // WM_NCLBUTTONDBLCLK: a double-click on the picture-in-picture window
++    // (all of it is "title bar"). We're inside SDL_PumpEvents() here, so
++    // only queue an event; the main loop leaves picture-in-picture.
++    if (message == 0x00A3) {
++        SDL_Event event;
++        SDL_zero(event);
++        event.type = SDL_USEREVENT;
++        event.user.code = SDL_CODE_PIP_EXIT;
++        SDL_PushEvent(&event);
++    }
++}
++#endif
++
++void Session::resizePictureInPicture(int steps)
++{
++    if (!m_PipActive || steps == 0) {
++        return;
++    }
++
++    int x, y, w, h;
++    SDL_GetWindowPosition(m_Window, &x, &y);
++    SDL_GetWindowSize(m_Window, &w, &h);
++
++    int displayIndex = SDL_GetWindowDisplayIndex(m_Window);
++    SDL_Rect usable;
++    if (displayIndex < 0 || SDL_GetDisplayUsableBounds(displayIndex, &usable) != 0) {
++        return;
++    }
++
++    // 10% per wheel step, between 240 px wide and the whole usable width
++    int newWidth = w + (w * steps) / 10;
++    if (newWidth == w) {
++        newWidth = w + (steps > 0 ? 1 : -1);
++    }
++    newWidth = SDL_max(newWidth, 240);
++    newWidth = SDL_min(newWidth, usable.w);
++    int newHeight = newWidth * m_StreamConfig.height / SDL_max(m_StreamConfig.width, 1);
++    if (newHeight > usable.h) {
++        newHeight = usable.h;
++        newWidth = newHeight * m_StreamConfig.width / SDL_max(m_StreamConfig.height, 1);
++    }
++
++    // Keep the corner nearest to the screen corner in place, so a window
++    // parked bottom-right grows up and left.
++    bool anchorRight = (x + w / 2) > (usable.x + usable.w / 2);
++    bool anchorBottom = (y + h / 2) > (usable.y + usable.h / 2);
++    int newX = anchorRight ? (x + w - newWidth) : x;
++    int newY = anchorBottom ? (y + h - newHeight) : y;
++
++    // Stay on the screen
++    newX = SDL_max(usable.x, SDL_min(newX, usable.x + usable.w - newWidth));
++    newY = SDL_max(usable.y, SDL_min(newY, usable.y + usable.h - newHeight));
++
++    SDL_SetWindowSize(m_Window, newWidth, newHeight);
++    SDL_SetWindowPosition(m_Window, newX, newY);
++}
++
++void Session::togglePictureInPicture()
++{
++    setPictureInPicture(!m_PipActive);
++}
++
++void Session::setPictureInPicture(bool enable)
++{
++    if (m_Window == nullptr || enable == m_PipActive) {
++        return;
++    }
++
++    if (enable && !WMUtils::isRunningDesktopEnvironment()) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                    "Picture-in-picture needs a desktop environment");
++        return;
++    }
++
++    if (enable) {
++        m_PipWasCapturing = m_InputHandler->isCaptureActive();
++        m_PipWasFullScreen = (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN) != 0;
++        if (m_PipWasFullScreen) {
++            // Leave full-screen the usual way (this also handles the decoder
++            // teardown that some renderers need for the transition).
++            toggleFullscreen();
++        }
++
++        Uint32 flags = SDL_GetWindowFlags(m_Window);
++        m_PipWasMaximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
++        if (flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) {
++            SDL_RestoreWindow(m_Window);
++        }
++
++        // Remember the normal window to come back to
++        SDL_GetWindowPosition(m_Window, &m_PipRestoreRect.x, &m_PipRestoreRect.y);
++        SDL_GetWindowSize(m_Window, &m_PipRestoreRect.w, &m_PipRestoreRect.h);
++
++        // Hand the mouse back to the desktop
++        m_InputHandler->setCaptureActive(false);
++
++        // Bottom-right corner of the usable area (above the taskbar) of the
++        // display the stream is on, a quarter of its width, stream aspect ratio.
++        int displayIndex = SDL_GetWindowDisplayIndex(m_Window);
++        SDL_Rect usable;
++        if (displayIndex < 0 || SDL_GetDisplayUsableBounds(displayIndex, &usable) != 0) {
++            if (displayIndex < 0 || SDL_GetDisplayBounds(displayIndex, &usable) != 0) {
++                usable = { 0, 0, 1920, 1080 };
++            }
++        }
++
++        int pipWidth = SDL_max(usable.w / 4, 320);
++        pipWidth = SDL_min(pipWidth, usable.w);
++        int pipHeight = pipWidth * m_StreamConfig.height / SDL_max(m_StreamConfig.width, 1);
++        pipHeight = SDL_min(pipHeight, usable.h);
++        const int margin = SDL_max(usable.w / 100, 8);
++
++        m_PipActive = true;
++
++        SDL_SetWindowBordered(m_Window, SDL_FALSE);
++        SDL_SetWindowSize(m_Window, pipWidth, pipHeight);
++        SDL_SetWindowPosition(m_Window,
++                              usable.x + usable.w - pipWidth - margin,
++                              usable.y + usable.h - pipHeight - margin);
++#if SDL_VERSION_ATLEAST(2, 0, 16)
++        SDL_SetWindowAlwaysOnTop(m_Window, SDL_TRUE);
++#endif
++        if (SDL_SetWindowHitTest(m_Window, pipHitTest, this) != 0) {
++            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                        "SDL_SetWindowHitTest() failed: %s",
++                        SDL_GetError());
++        }
++#ifdef Q_OS_WIN32
++        {
++            SDL_SysWMinfo info;
++            SDL_VERSION(&info.version);
++            if (SDL_GetWindowWMInfo(m_Window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
++                SDL_SetWindowsMessageHook(pipWindowsMessageHook, (void*)info.info.win.window);
++            }
++        }
++#endif
++
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                    "Entered picture-in-picture: %dx%d",
++                    pipWidth, pipHeight);
++    }
++    else {
++        m_PipActive = false;
++
++        SDL_SetWindowHitTest(m_Window, nullptr, nullptr);
++#ifdef Q_OS_WIN32
++        SDL_SetWindowsMessageHook(nullptr, nullptr);
++#endif
++#if SDL_VERSION_ATLEAST(2, 0, 16)
++        SDL_SetWindowAlwaysOnTop(m_Window, SDL_FALSE);
++#endif
++
++        // Win+Up or similar may have maximized the small window
++        if (SDL_GetWindowFlags(m_Window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) {
++            SDL_RestoreWindow(m_Window);
++        }
++
++        SDL_SetWindowBordered(m_Window, SDL_TRUE);
++        if (m_PipRestoreRect.w > 0 && m_PipRestoreRect.h > 0) {
++            SDL_SetWindowSize(m_Window, m_PipRestoreRect.w, m_PipRestoreRect.h);
++            SDL_SetWindowPosition(m_Window, m_PipRestoreRect.x, m_PipRestoreRect.y);
++        }
++        if (m_PipWasMaximized) {
++            SDL_MaximizeWindow(m_Window);
++        }
++
++        if (m_PipWasFullScreen) {
++            toggleFullscreen();
++        }
++
++        SDL_RaiseWindow(m_Window);
++
++        if (m_PipWasCapturing) {
++            m_InputHandler->setCaptureActive(true);
++        }
++
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                    "Left picture-in-picture");
++    }
++
++    m_InputHandler->updateKeyboardGrabState();
++    m_InputHandler->updatePointerRegionLock();
++}
++
+ void Session::notifyMouseEmulationMode(bool enabled)
+ {
+     m_MouseEmulationRefCount += enabled ? 1 : -1;
+@@ -1935,11 +2168,23 @@ void Session::exec()
+     // for if/when we enter full-screen mode.
+     updateOptimalWindowDisplayMode();
+ 
++    // Start in the small picture-in-picture window if requested. Leaving it
++    // later goes to the mode chosen in the settings (full-screen or windowed).
++    bool startInPip = m_Preferences->pipOnStart && WMUtils::isRunningDesktopEnvironment();
++
+     // Enter full screen if requested
+-    if (m_IsFullScreen) {
++    if (m_IsFullScreen && !startInPip) {
+         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+     }
+ 
++    if (startInPip) {
++        setPictureInPicture(true);
++
++        // As if we had left the normal start-up mode
++        m_PipWasFullScreen = m_IsFullScreen;
++        m_PipWasCapturing = m_IsFullScreen || m_Preferences->absoluteMouseMode;
++    }
++
+     bool needsFirstEnterCapture = false;
+     bool needsPostDecoderCreationCapture = false;
+ 
+@@ -1947,7 +2192,7 @@ void Session::exec()
+     // We still capture in windowed absolute mode because it doesn't
+     // constrain the motion of the cursor. This allows the user to
+     // easily reposition or resize the window.
+-    if (m_IsFullScreen || m_Preferences->absoluteMouseMode) {
++    if ((m_IsFullScreen || m_Preferences->absoluteMouseMode) && !m_PipActive) {
+         // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
+         // event where it seems to work consistently on GNOME. For other platforms,
+         // especially where SDL may call SDL_RecreateWindow(), we must only capture
+@@ -2043,6 +2288,9 @@ void Session::exec()
+             case SDL_CODE_FLUSH_WINDOW_EVENT_BARRIER:
+                 m_FlushingWindowEventsRef--;
+                 break;
++            case SDL_CODE_PIP_EXIT:
++                setPictureInPicture(false);
++                break;
+             case SDL_CODE_GAMECONTROLLER_RUMBLE:
+                 m_InputHandler->rumble((uint16_t)(uintptr_t)event.user.data1,
+                                        (uint16_t)((uintptr_t)event.user.data2 >> 16),
+@@ -2091,6 +2339,13 @@ void Session::exec()
+             case SDL_WINDOWEVENT_LEAVE:
+                 m_InputHandler->notifyMouseLeave();
+                 break;
++            case SDL_WINDOWEVENT_MAXIMIZED:
++                // Something maximized the picture-in-picture window (e.g. Win+Up):
++                // take that as "go back".
++                if (m_PipActive && (SDL_GetWindowFlags(m_Window) & SDL_WINDOW_MAXIMIZED)) {
++                    setPictureInPicture(false);
++                }
++                break;
+             }
+ 
+             presence.runCallbacks();
+@@ -2291,6 +2546,15 @@ void Session::exec()
+             m_InputHandler->handleMouseMotionEvent(&event.motion);
+             break;
+         case SDL_MOUSEWHEEL:
++            if (m_PipActive && !m_InputHandler->isCaptureActive()) {
++                // Mouse wheel over the picture-in-picture window resizes it
++                int steps = event.wheel.y;
++                if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
++                    steps = -steps;
++                }
++                resizePictureInPicture(steps);
++                break;
++            }
+             m_InputHandler->handleMouseWheelEvent(&event.wheel);
+             break;
+         case SDL_CONTROLLERAXISMOTION:
+diff --git a/app/streaming/session.h b/app/streaming/session.h
+index 2769d53a..2e2699e0 100644
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -169,6 +169,23 @@ private:
+ 
+     void toggleFullscreen();
+ 
++    // Picture-in-picture: a small, borderless, always-on-top window in a
++    // corner of the screen. Drag it anywhere, mouse wheel to resize it,
++    // double-click it (or Ctrl+Alt+Shift+P again) to go back.
++    void togglePictureInPicture();
++
++    void setPictureInPicture(bool enable);
++
++    void resizePictureInPicture(int steps);
++
++    static
++    SDL_HitTestResult SDLCALL pipHitTest(SDL_Window* window, const SDL_Point* area, void* data);
++
++#ifdef Q_OS_WIN32
++    static
++    void SDLCALL pipWindowsMessageHook(void* userdata, void* hWnd, unsigned int message, Uint64 wParam, Sint64 lParam);
++#endif
++
+     void notifyMouseEmulationMode(bool enabled);
+ 
+     void updateOptimalWindowDisplayMode();
+@@ -255,6 +272,11 @@ private:
+     SDL_mutex* m_DecoderLock;
+     bool m_AudioMuted;
+     Uint32 m_FullScreenFlag;
++    bool m_PipActive;
++    bool m_PipWasFullScreen;
++    bool m_PipWasMaximized;
++    bool m_PipWasCapturing;
++    SDL_Rect m_PipRestoreRect;
+     QQuickWindow* m_QtWindow;
+     bool m_UnexpectedTermination;
+     SdlInputHandler* m_InputHandler;
+diff --git a/app/gui/SettingsView.qml b/app/gui/SettingsView.qml
+--- a/app/gui/SettingsView.qml
++++ b/app/gui/SettingsView.qml
+@@ -855,6 +855,23 @@ Flickable {
+                     ToolTip.text: qsTr("Fullscreen generally provides the best performance, but borderless windowed may work better with features like macOS Spaces, Alt+Tab, screenshot tools, on-screen overlays, etc.")
+                 }
+ 
++                RcCheckBox {
++                    id: pipOnStartCheck
++                    width: parent.width
++                    hoverEnabled: true
++                    visible: SystemProperties.hasDesktopEnvironment
++                    text: qsTr("Start streams in picture-in-picture")
++                    checked: StreamingPreferences.pipOnStart
++                    onCheckedChanged: {
++                        StreamingPreferences.pipOnStart = checked
++                    }
++
++                    ToolTip.delay: 1000
++                    ToolTip.timeout: 5000
++                    ToolTip.visible: hovered
++                    ToolTip.text: qsTr("The stream opens in a small window that stays on top of your other windows. Drag it to move it, scroll on it to resize it, double-click it for the full view. Ctrl+Alt+Shift+P switches at any time during a stream.")
++                }
++
+                 Column {
+                     spacing: 8
+                     width: parent.width

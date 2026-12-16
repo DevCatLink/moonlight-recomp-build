@@ -43,6 +43,11 @@ jobs:
           # index (LF blobs), then rewrite the work tree from the index.
           tr -d '\r' < ../recomp/moonlight-qt-recomp.patch > "$RUNNER_TEMP/qt.patch"
           git apply --cached --whitespace=nowarn "$RUNNER_TEMP/qt.patch"
+          # Beta: picture-in-picture mode on top of the Recomp look
+          if [ -f ../recomp/moonlight-qt-pip.patch ]; then
+            tr -d '\r' < ../recomp/moonlight-qt-pip.patch > "$RUNNER_TEMP/pip.patch"
+            git apply --cached --whitespace=nowarn "$RUNNER_TEMP/pip.patch"
+          fi
           git checkout-index -a -f
           git status --short | head -50
 
